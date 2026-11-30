@@ -1,70 +1,134 @@
 #!/usr/bin/env python3
+"""Turns a text file into handwritten A4 pages (SVG), writing word by word.
+
+Usage:   python generate_page.py --input input_text.txt --out notes.svg
+Output:  notes_1.svg, notes_2.svg, ...  (one file per page)
+"""
 import argparse
+import glob
+import json
 import math
-import textwrap
+import os
+import random
 import xml.etree.ElementTree as ET
+
 import numpy as np
 import torch
 import torch.nn.functional as F
-from train import GravesHandwritingModel
 
+from train import GravesHandwritingModel, END_IDX
+
+X_HEIGHT_PX = 42.0             # baseline (120) minus x-height line (78) in the recording page
+GUIDE_SPAN_PX = 110.0          # typical top-to-bottom height of a written line, in recording pixels
+
+
+# ==========================================
+# 1. Measurements taken from your own words
+# ==========================================
+
+def word_stats(data_dir="dataset_words"):
+    path = os.path.join(data_dir, "stats.json")
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    print("WARNING: dataset_words/stats.json not found, using default measurements.")
+    return dict(space_px=25.0, baseline_offset=21.0)
+
+
+def load_width_model(data_dir="dataset_words"):
+    """Learns how wide each character usually is in your handwriting, so we can tell
+    when a generated word came out too narrow (skipped letters) or too wide."""
+    texts, widths = [], []
+    for fp in sorted(glob.glob(os.path.join(data_dir, "word_*.json"))):
+        with open(fp, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        xs = [p["x"] for s in d["strokes"] for p in s]
+        if xs and d["text"]:
+            texts.append(d["text"])
+            widths.append(max(xs) - min(xs))
+    if len(texts) < 20:
+        return {"r": 30.0, "w": {}}
+    r = sum(widths) / sum(len(t) for t in texts)
+    chars = sorted(set("".join(texts)))
+    idx = {c: j for j, c in enumerate(chars)}
+    A = np.zeros((len(texts), len(chars)))
+    for i, t in enumerate(texts):
+        for c in t:
+            A[i, idx[c]] += 1.0
+    y = np.array(widths) - r * np.array([len(t) for t in texts])
+    delta = np.linalg.solve(A.T @ A + 5.0 * np.eye(len(chars)), A.T @ y)   # ridge: rare chars stay near average
+    return {"r": r, "w": {c: max(0.3 * r, r + delta[j]) for c, j in idx.items()}}
+
+
+def expected_width(model, text):
+    return max(1.0, sum(model["w"].get(c, model["r"]) for c in text))
+
+
+# ==========================================
+# 2. Generating one line of handwriting
+# ==========================================
 
 @torch.no_grad()
-def synthesize_line(model, text, char2idx, mean, std, bias=0.75, device="cpu"):
+def synthesize_line(model, text, char2idx, mean, std, bias=0.75, device="cpu", tail_steps=12):
+    """Returns (strokes, finished). 'finished' is False if the model never reached the end of the text."""
     model.eval()
-    text = text.strip() + " "
-    chars = torch.tensor([[char2idx.get(c, 1) for c in text]], dtype=torch.long, device=device)
+    ids = [char2idx.get(c, 1) for c in text.strip()] + [END_IDX]
+    chars = torch.tensor([ids], dtype=torch.long, device=device)
     U = chars.shape[1]
     char_vecs = model.char_embed(chars)
     u_idx = torch.arange(U, device=device, dtype=torch.float32).view(1, 1, U)
 
-    h1 = torch.zeros(1, model.hidden_size, device=device)
-    c1 = torch.zeros(1, model.hidden_size, device=device)
-    h2 = torch.zeros(1, model.hidden_size, device=device)
-    c2 = torch.zeros(1, model.hidden_size, device=device)
-    h3 = torch.zeros(1, model.hidden_size, device=device)
-    c3 = torch.zeros(1, model.hidden_size, device=device)
+    H = model.hidden_size
+    h1 = torch.zeros(1, H, device=device); c1 = torch.zeros(1, H, device=device)
+    h2 = torch.zeros(1, H, device=device); c2 = torch.zeros(1, H, device=device)
+    h3 = torch.zeros(1, H, device=device); c3 = torch.zeros(1, H, device=device)
 
     kappa = torch.zeros(1, model.K, 1, device=device)
     w = torch.zeros(1, 64, device=device)
     x_t = torch.zeros(1, 3, device=device)
 
+    reading_speed = float(model.kappa_scale) * 0.693        # characters per step
+    max_steps = int(U / reading_speed * 2.5) + 200
+
     strokes = []
     cur_stroke = [(0.0, 0.0)]
     cur_x, cur_y = 0.0, 0.0
+    finished = False
+    last_pen_up = False       # was the previous point the end of a stroke?
+    ending = False            # reading head reached <END>: finish the current stroke, then stop
+    tail_left = tail_steps
 
-    max_steps = max(400, len(text) * 45)
-    for _ in range(max_steps):
-        inp1 = torch.cat([x_t, w], dim=-1)
-        h1, c1 = model.lstm1(inp1, (h1, c1))
+    for step in range(max_steps):
+        h1, c1 = model.lstm1(torch.cat([x_t, w], dim=-1), (h1, c1))
 
         win_params = model.window_layer(h1)
         alpha, beta, kappa_delta = torch.chunk(win_params, 3, dim=-1)
         alpha = F.softplus(alpha).unsqueeze(-1) + 1e-4
         beta = F.softplus(beta).unsqueeze(-1) + 1e-4
-        kappa = kappa + F.softplus(kappa_delta).unsqueeze(-1) * 0.5
+        kappa = kappa + F.softplus(kappa_delta).unsqueeze(-1) * model.kappa_scale
 
-        phi = torch.sum(alpha * torch.exp(-beta * (kappa - u_idx) ** 2), dim=1)
+        phi = torch.sum(alpha * torch.exp(-beta * (kappa - u_idx) ** 2), dim=1)   # (1, U)
         w = torch.bmm(phi.unsqueeze(1), char_vecs).squeeze(1)
 
-        # Stop once attention passes the last character
-        if kappa[0, :, 0].mean().item() > U + 0.5:
-            break
+        # When the reading head reaches <END>, let the pen finish its current stroke, then stop
+        if not ending and step > 2 and phi[0, -1] > phi[0, :-1].max():
+            if last_pen_up or tail_steps <= 0:
+                finished = True
+                break
+            ending = True
 
-        inp2 = torch.cat([x_t, w, h1], dim=-1)
-        h2, c2 = model.lstm2(inp2, (h2, c2))
-        inp3 = torch.cat([x_t, w, h2], dim=-1)
-        h3, c3 = model.lstm3(inp3, (h3, c3))
+        h2, c2 = model.lstm2(torch.cat([x_t, w, h1], dim=-1), (h2, c2))
+        h3, c3 = model.lstm3(torch.cat([x_t, w, h2], dim=-1), (h3, c3))
 
         out = model.mdn_out(torch.cat([h1, h2, h3], dim=-1))[0]
         eos_prob = torch.sigmoid(out[0]).item()
         pi, mu_x, mu_y, sig_x, sig_y, rho = torch.split(out[1:], model.M, dim=-1)
 
-        # Apply neatness bias
+        # "Neatness" bias: favour the most likely options and shrink randomness
         pi = F.softmax(pi * (1.0 + bias), dim=-1)
-        sig_x = torch.exp(torch.clamp(sig_x - bias, -6.0, 3.0))
-        sig_y = torch.exp(torch.clamp(sig_y - bias, -6.0, 3.0))
-        rho = torch.tanh(rho) * 0.995
+        sig_x = torch.exp(torch.clamp(sig_x, -4.0, 3.0) - bias) + 1e-2
+        sig_y = torch.exp(torch.clamp(sig_y, -4.0, 3.0) - bias) + 1e-2
+        rho = torch.tanh(rho) * 0.95
 
         comp = torch.multinomial(pi, 1).item()
         mx, my = mu_x[comp].item(), mu_y[comp].item()
@@ -74,130 +138,225 @@ def synthesize_line(model, text, char2idx, mean, std, bias=0.75, device="cpu"):
         z1, z2 = np.random.randn(), np.random.randn()
         nx = mx + sx * z1
         ny = my + sy * (r * z1 + math.sqrt(max(1e-6, 1.0 - r * r)) * z2)
+        pen_up = 1.0 if np.random.rand() < eos_prob else 0.0
 
-        dx = nx * std[0] + mean[0]
-        dy = ny * std[1] + mean[1]
-        pen_up = 1.0 if (np.random.rand() < eos_prob) else 0.0
-
-        cur_x += dx
-        cur_y += dy
+        cur_x += nx * std[0] + mean[0]
+        cur_y += ny * std[1] + mean[1]
         cur_stroke.append((cur_x, cur_y))
 
         if pen_up > 0.5:
-            if len(cur_stroke) > 1:
-                strokes.append(cur_stroke)
+            strokes.append(cur_stroke)
             cur_stroke = []
+        last_pen_up = pen_up > 0.5
+
+        if ending:
+            tail_left -= 1
+            if pen_up > 0.5 or tail_left <= 0:
+                finished = True
+                break
 
         x_t = torch.tensor([[nx, ny, pen_up]], dtype=torch.float32, device=device)
 
-    if len(cur_stroke) > 1:
+    if len(cur_stroke) > 0:
         strokes.append(cur_stroke)
-    return strokes
+    return strokes, finished
 
 
-def render_a4_svg(lines_strokes, out_path="output_page.svg", page_w_mm=210.0, page_h_mm=297.0,
-                  margin_left_mm=20.0, margin_top_mm=20.0, line_spacing_mm=10.0, scale=0.065,
-                  show_ruled_lines=False):
-    ns = "http://www.w3.org/2000/" + "svg"
-    tag = "s" + "vg"
-    root = ET.Element(
-        tag,
-        {
-            "xmlns": ns,
-            "width": f"{page_w_mm}mm",
-            "height": f"{page_h_mm}mm",
-            "viewBox": f"0 0 {page_w_mm} {page_h_mm}",
-        },
-    )
-    ET.SubElement(root, "rect", {"width": "100%", "height": "100%", "fill": "white"})
+# ==========================================
+# 3. Cleaning up and placing words
+# ==========================================
 
-    for row_idx, strokes in enumerate(lines_strokes):
-        y_base = margin_top_mm + (row_idx + 1) * line_spacing_mm
-        if y_base > page_h_mm - 15.0:
-            break
+def smooth(stroke):
+    """Very light smoothing to remove tiny sampling jitter (endpoints stay fixed)."""
+    if len(stroke) < 4:
+        return stroke
+    out = stroke.copy()
+    out[1:-1] = (stroke[:-2] + 2.0 * stroke[1:-1] + stroke[2:]) / 4.0
+    return out
 
-        if show_ruled_lines:
-            ET.SubElement(
-                root,
-                "line",
-                {
-                    "x1": f"{margin_left_mm:.2f}",
-                    "y1": f"{y_base:.2f}",
-                    "x2": f"{page_w_mm - 15.0:.2f}",
-                    "y2": f"{y_base:.2f}",
-                    "stroke": "#cfd8dc",
-                    "stroke-width": "0.2",
-                },
-            )
 
-        for stroke in strokes:
-            for i in range(1, len(stroke)):
-                x1 = margin_left_mm + stroke[i - 1][0] * scale
-                y1 = y_base + stroke[i - 1][1] * scale
-                x2 = margin_left_mm + stroke[i][0] * scale
-                y2 = y_base + stroke[i][1] * scale
+def normalize_word(strokes, baseline_offset):
+    """Moves a word to start at x=0 and puts its baseline at y=0 (negative y = above the line)."""
+    arrs = [np.array(s, dtype=np.float64) for s in strokes if len(s) > 0]
+    if not arrs:
+        return []
+    allp = np.concatenate(arrs, axis=0)
+    x0 = allp[:, 0].min()
+    baseline = float(np.median(allp[:, 1])) + baseline_offset
+    out = []
+    for a in arrs:
+        a[:, 0] -= x0
+        a[:, 1] -= baseline
+        out.append(smooth(a))
+    return out
 
-                # Velocity-based ballpoint ink thickness (in mm)
-                dist = math.hypot(stroke[i][0] - stroke[i - 1][0], stroke[i][1] - stroke[i - 1][1])
-                w_mm = max(0.28, min(0.46, 0.44 - dist * 0.015))
 
-                ET.SubElement(
-                    root,
-                    "line",
-                    {
-                        "x1": f"{x1:.3f}",
-                        "y1": f"{y1:.3f}",
-                        "x2": f"{x2:.3f}",
-                        "y2": f"{y2:.3f}",
-                        "stroke": "#162447",  # Dark blue ballpoint ink
-                        "stroke-width": f"{w_mm:.3f}",
-                        "stroke-linecap": "round",
-                    },
-                )
+def layout_words(words, avail_px, space_px, wobble=1.2):
+    """Places words left to right and starts a new line when the next word does not fit."""
+    lines, cur, cursor = [], [], 0.0
+    for w in words:
+        if not w:
+            continue
+        width = max(a[:, 0].max() for a in w)
+        gap = space_px * random.uniform(0.85, 1.2) if cur else 0.0
+        if cur and cursor + gap + width > avail_px:
+            lines.append(cur)
+            cur, cursor, gap = [], 0.0, 0.0
+        start = cursor + gap
+        dy = random.gauss(0.0, wobble)                    # tiny baseline wobble per word
+        for a in w:
+            b = a.copy()
+            b[:, 0] += start
+            b[:, 1] += dy
+            cur.append(b)
+        cursor = start + width
+    if cur:
+        lines.append(cur)
+    return lines
 
-    ET.ElementTree(root).write(out_path, encoding="utf-8", xml_declaration=True)
-    print(f"Generated printable vector page: {out_path}")
 
+# ==========================================
+# 4. Drawing pages
+# ==========================================
+
+def line_path(strokes_px, scale, ox, oy):
+    parts = []
+    for s in strokes_px:
+        xs = ox + s[:, 0] * scale
+        ys = oy + s[:, 1] * scale
+        if len(s) == 1:
+            parts.append(f"M{xs[0]:.2f} {ys[0]:.2f}h0.01")   # a dot
+        else:
+            parts.append(f"M{xs[0]:.2f} {ys[0]:.2f}" +
+                         "".join(f"L{x:.2f} {y:.2f}" for x, y in zip(xs[1:], ys[1:])))
+    return "".join(parts)
+
+
+def render_pages(lines, out_path, scale, spacing, margins, ruled, ink_width=0.35):
+    page_w, page_h = 210.0, 297.0
+    ml, mr, mt, mb = margins
+    per_page = max(1, int((page_h - mt - mb) / spacing))
+    stem, ext = os.path.splitext(out_path)
+    ext = ext or ".svg"
+
+    written = []
+    for page_idx in range(0, len(lines), per_page):
+        page_lines = lines[page_idx:page_idx + per_page]
+        root = ET.Element("svg", {
+            "xmlns": "http://www.w3.org/2000/svg",
+            "width": f"{page_w}mm", "height": f"{page_h}mm",
+            "viewBox": f"0 0 {page_w} {page_h}",
+        })
+        ET.SubElement(root, "rect", {"width": "100%", "height": "100%", "fill": "white"})
+        for row, strokes_px in enumerate(page_lines):
+            y_base = mt + (row + 1) * spacing
+            if ruled:
+                ET.SubElement(root, "line", {
+                    "x1": f"{ml:.2f}", "y1": f"{y_base:.2f}",
+                    "x2": f"{page_w - mr:.2f}", "y2": f"{y_base:.2f}",
+                    "stroke": "#cfd8dc", "stroke-width": "0.2"})
+            d = line_path(strokes_px, scale, ml, y_base)
+            if d:
+                ET.SubElement(root, "path", {
+                    "d": d, "fill": "none", "stroke": "#162447",
+                    "stroke-width": f"{ink_width}", "stroke-linecap": "round",
+                    "stroke-linejoin": "round"})
+        path = f"{stem}_{page_idx // per_page + 1}{ext}"
+        ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+        written.append(path)
+    return written
+
+
+# ==========================================
+# 5. Main
+# ==========================================
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", default="checkpoints/handwriting_model.pt")
-    parser.add_argument("--input", default="input_text.txt", help="UTF-8 text file to render")
-    parser.add_argument("--out", default="output_page.svg")
-    parser.add_argument("--bias", type=float, default=0.75, help="Neatness (0.3 = messy, 1.0 = neat)")
-    parser.add_argument("--chars-per-line", type=int, default=55)
-    parser.add_argument("--ruled", action="store_true", help="Draw faint ruled notebook lines")
+    parser.add_argument("--input", default="input_text.txt", help="UTF-8 text file to write out")
+    parser.add_argument("--out", default="output_page.svg", help="output name; pages become name_1.svg, name_2.svg ...")
+    parser.add_argument("--bias", type=float, default=0.75, help="neatness: 0.3 = messy, 1.0 = very neat")
+    parser.add_argument("--scale", type=float, default=0.07, help="mm per recording pixel (0.07 = letters about 3 mm high)")
+    parser.add_argument("--line-spacing", type=float, default=0.0, help="mm between lines; 0 = automatic")
+    parser.add_argument("--margin-left", type=float, default=20.0)
+    parser.add_argument("--margin-right", type=float, default=15.0)
+    parser.add_argument("--margin-top", type=float, default=20.0)
+    parser.add_argument("--margin-bottom", type=float, default=15.0)
+    parser.add_argument("--candidates", type=int, default=4,
+                        help="generate each word this many times and keep the best-looking one")
+    parser.add_argument("--tail-steps", type=int, default=12,
+                        help="extra steps allowed to finish the last stroke of a word")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--ruled", action="store_true", help="draw faint ruled lines")
     args = parser.parse_args()
+
+    if args.seed is not None:
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        random.seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
-
-    model = GravesHandwritingModel(vocab_size=len(ckpt["char2idx"])).to(device)
+    model = GravesHandwritingModel(vocab_size=len(ckpt["char2idx"]), **ckpt["config"]).to(device)
     model.load_state_dict(ckpt["model_state"])
+    model.eval()
+    char2idx, mean, std = ckpt["char2idx"], ckpt["mean"], ckpt["std"]
+    print(f"Loaded model from epoch {ckpt.get('epoch', '?')} (validation loss {ckpt.get('val_loss', float('nan')):.3f})")
+
+    stats = word_stats()
+    width_model = load_width_model()
 
     if not os.path.exists(args.input):
-        sample_text = (
-            "Конспект по физике: второй закон Ньютона F = m * a.\n"
-            "Основное тригонометрическое тождество: sin^2(α) + cos^2(α) = 1.\n"
-            "Угловая скорость ω = 2 * π * ν = Δφ / Δt; погрешность ≈ 2%."
-        )
         with open(args.input, "w", encoding="utf-8") as f:
-            f.write(sample_text)
-
+            f.write("Конспект по физике: второй закон Ньютона F = m * a.\n"
+                    "Угловая скорость ω = 2 * π * ν = Δφ / Δt; погрешность ≈ 2%.")
     with open(args.input, "r", encoding="utf-8") as f:
-        raw_paragraphs = [line.strip() for line in f if line.strip()]
+        paragraphs = [line.strip() for line in f if line.strip()]
 
-    wrapped_lines = []
-    for para in raw_paragraphs:
-        wrapped_lines.extend(textwrap.wrap(para, width=args.chars_per_line))
+    unknown = sorted({c for p in paragraphs for c in p if c not in char2idx and not c.isspace()})
+    if unknown:
+        print(f"WARNING: not in your handwriting data, will look wrong: {''.join(unknown)}")
 
-    all_strokes = []
-    for line in wrapped_lines:
-        print(f"Synthesizing: {line}")
-        s = synthesize_line(model, line, ckpt["char2idx"], ckpt["mean"], ckpt["std"], bias=args.bias, device=device)
-        all_strokes.append(s)
+    scale = args.scale
+    avail_w = 210.0 - args.margin_left - args.margin_right
+    spacing = args.line_spacing or max(6.0, GUIDE_SPAN_PX * scale)
+    margins = (args.margin_left, args.margin_right, args.margin_top, args.margin_bottom)
 
-    render_a4_svg(all_strokes, out_path=args.out, show_ruled_lines=args.ruled)
+    total_words = sum(len(p.split()) for p in paragraphs)
+    print(f"{total_words} words | letter height about {X_HEIGHT_PX * scale:.1f} mm | line spacing {spacing:.1f} mm")
+
+    lines, done = [], 0
+    for para in paragraphs:
+        words = []
+        for token in para.split():
+            expected = expected_width(width_model, token)
+            best = None
+            for _ in range(max(1, args.candidates)):
+                strokes, finished = synthesize_line(model, token, char2idx, mean, std,
+                                                    bias=args.bias, device=device,
+                                                    tail_steps=args.tail_steps)
+                norm = normalize_word(strokes, stats["baseline_offset"])
+                if not norm:
+                    continue
+                width = max(a[:, 0].max() for a in norm)
+                score = abs(width - expected) / expected + (0.0 if finished else 1.0)
+                if best is None or score < best[0]:
+                    best = (score, norm)
+            if best is None:
+                print(f"  note: could not generate: {token}")
+                words.append([])
+            else:
+                if best[0] > 0.5:
+                    print(f"  note: this word probably looks off: {token}")
+                words.append(best[1])
+            done += 1
+            if done % 10 == 0 or done == total_words:
+                print(f"  {done}/{total_words} words")
+        lines += layout_words(words, avail_w / scale, stats["space_px"])
+
+    for path in render_pages(lines, args.out, scale, spacing, margins, args.ruled):
+        print(f"Saved {path}")
 
 
 if __name__ == "__main__":
