@@ -349,7 +349,7 @@ def report_alignment(model, loader, device):
           f"(healthy = numbers grow steadily, roughly {[round(n_chars*f) for f in (0.25,0.5,0.75,1.0)]})")
 
 
-def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=200):
+def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=200, resume=""):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"Training on device: {device}")
 
@@ -361,6 +361,13 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
     model = GravesHandwritingModel(
         vocab_size=len(info["char2idx"]), kappa_scale=info["kappa_scale"], **config
     ).to(device)
+
+    best_val = float("inf")
+    if resume and os.path.isfile(resume):
+        ckpt = torch.load(resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state"])
+        best_val = ckpt.get("val_loss", float("inf"))
+        log(f"Resumed weights from {resume} (starting best_val = {best_val:.3f})")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     total_steps = epochs * len(train_loader)
@@ -374,7 +381,10 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
 
     os.makedirs("checkpoints", exist_ok=True)
-    best_val = float("inf")
+
+    # If validation loss doesn't improve for 35 epochs, training exits.
+    epochs_no_improve = 0
+    patience = 35
 
     def save(path, epoch, val_loss):
         torch.save({
@@ -413,7 +423,10 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
 
         if val_loss < best_val:
             best_val = val_loss
+            epochs_no_improve = 0
             save("checkpoints/handwriting_model.pt", epoch, val_loss)
+        else:
+            epochs_no_improve += 1
 
         if epoch % 5 == 0 or epoch == 1:
             log(f"Epoch {epoch:03d}/{epochs} | train {train_loss:.3f} | "
@@ -421,6 +434,12 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
         if epoch % 25 == 0:
             report_alignment(model, val_loader, device)
             save("checkpoints/last.pt", epoch, val_loss)
+
+        # Early exit when training is stuck.
+        if epochs_no_improve >= patience:
+            log(f"Early stopping at epoch {epoch} (no improvement for {patience} epochs).")
+            break
+
 
     save("checkpoints/last.pt", epochs, val_loss)
     log(f"Done. Best validation loss {best_val:.3f} saved in checkpoints/handwriting_model.pt")
@@ -433,5 +452,7 @@ if __name__ == "__main__":
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--lr", type=float, default=5e-4)
+    ap.add_argument("--resume", default="", help="specify 'checkpoints/handwriting_model.pt' if want to resume")
+
     a = ap.parse_args()
-    train(data_dir=a.data, epochs=a.epochs, batch_size=a.batch, lr=a.lr)
+    train(data_dir=a.data, epochs=a.epochs, batch_size=a.batch, lr=a.lr, resume=a.resume)
