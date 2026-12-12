@@ -16,6 +16,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from style_tools import dataset_geometry
 from train import GravesHandwritingModel, END_IDX
 
 X_HEIGHT_PX = 42.0             # baseline (120) minus x-height line (78) in the recording page
@@ -175,18 +176,22 @@ def smooth(stroke):
     return out
 
 
-def normalize_word(strokes, baseline_offset):
-    """Moves a word to start at x=0 and puts its baseline at y=0 (negative y = above the line)."""
+def normalize_word(strokes, baseline_offset, slant_deg=0.0):
+    """Moves a word to start at x=0 and puts its baseline at y=0 (negative y = above the line).
+    slant_deg > 0 leans the word further to the right, < 0 to the left."""
     arrs = [np.array(s, dtype=np.float64) for s in strokes if len(s) > 0]
     if not arrs:
         return []
     allp = np.concatenate(arrs, axis=0)
-    x0 = allp[:, 0].min()
     baseline = float(np.median(allp[:, 1])) + baseline_offset
+    t = math.tan(math.radians(slant_deg))
+    for a in arrs:
+        a[:, 1] -= baseline
+        a[:, 0] -= a[:, 1] * t          # points above the baseline (negative y) move right when t > 0
+    x0 = min(a[:, 0].min() for a in arrs)
     out = []
     for a in arrs:
         a[:, 0] -= x0
-        a[:, 1] -= baseline
         out.append(smooth(a))
     return out
 
@@ -232,7 +237,67 @@ def line_path(strokes_px, scale, ox, oy):
     return "".join(parts)
 
 
-def render_pages(lines, out_path, scale, spacing, margins, ruled, ink_width=0.35):
+def smooth_noise(n, rng, corr=1.5):
+    """Random numbers with mean 0 and standard deviation about 1. 'corr' = how many points
+    it takes for the value to change noticeably (small = quick changes)."""
+    if n < 2:
+        return np.zeros(n)
+    m = int(math.ceil(3 * corr))
+    k = np.exp(-0.5 * (np.arange(-m, m + 1) / corr) ** 2)
+    z = np.convolve(rng.standard_normal(n + 2 * m), k / k.sum(), mode="valid")[:n]
+    return z / math.sqrt((k ** 2).sum() / k.sum() ** 2)
+
+
+def stroke_polygon(xy, widths, cap_points=5):
+    """Outline (as a list of points) of a pen stroke whose thickness changes along its length."""
+    n = len(xy)
+    if n == 1:
+        a = np.linspace(0, 2 * math.pi, 13)[:-1]
+        r = widths[0] / 2
+        return list(zip(xy[0, 0] + r * np.cos(a), xy[0, 1] + r * np.sin(a)))
+    idx = np.arange(n)
+    t = xy[np.minimum(idx + 2, n - 1)] - xy[np.maximum(idx - 2, 0)]    # direction over a few points: stable at the ends
+    length = np.hypot(t[:, 0], t[:, 1])
+    length[length < 1e-9] = 1.0
+    t = t / length[:, None]
+    nrm = np.stack([-t[:, 1], t[:, 0]], axis=1)
+    half = (widths / 2.0)[:, None]
+    left, right = xy + nrm * half, xy - nrm * half
+    phis = np.linspace(math.pi / 2, -math.pi / 2, cap_points + 2)[1:-1]
+    end_cap = [xy[-1] + half[-1] * (math.sin(p) * nrm[-1] + math.cos(p) * t[-1]) for p in phis]
+    start_cap = [xy[0] + half[0] * (math.sin(p) * -nrm[0] + math.cos(p) * -t[0]) for p in phis]
+    return list(map(tuple, left)) + list(map(tuple, end_cap)) + list(map(tuple, right[::-1])) + list(map(tuple, start_cap))
+
+
+def line_shapes(strokes_px, scale, ox, oy, ink_width, variation, rng, direction=0.0, detail=1.5, taper=0.0):
+    """Draws each stroke as a filled shape whose thickness varies along the stroke:
+    random changes (variation, detail) plus an optional 'direction' effect (off by default)."""
+    parts = []
+    for s in strokes_px:
+        xy = np.stack([ox + s[:, 0] * scale, oy + s[:, 1] * scale], axis=1)
+        factor = 1.0 + variation * smooth_noise(len(xy), rng, detail)
+        if direction != 0 and len(xy) >= 3:
+            t = np.gradient(xy, axis=0)
+            t = np.stack([np.convolve(t[:, 0], np.ones(3) / 3, mode="same"),
+                          np.convolve(t[:, 1], np.ones(3) / 3, mode="same")], axis=1)
+            cos2 = (t[:, 0] ** 2 - t[:, 1] ** 2) / np.maximum(t[:, 0] ** 2 + t[:, 1] ** 2, 1e-12)
+            factor = factor * (1.0 - direction * cos2)        # direction > 0: vertical thicker; direction < 0: vertical thinner
+        if taper > 0 and len(xy) >= 3:
+            m = len(xy)
+            reach = min(3, (m - 1) // 2)                  # the taper covers the last 3 points
+            ramp = np.ones(m)
+            for j in range(reach + 1):
+                ramp[m - 1 - j] = min(ramp[m - 1 - j], 1.0 - taper * (1.0 - j / max(1, reach)))          # end: thinner
+                ramp[j] = min(ramp[j], 1.0 - 0.5 * taper * (1.0 - j / max(1, reach)))                    # start: a little thinner
+            factor = factor * ramp
+        factor = np.clip(factor, 0.4, 1.6)
+        poly = stroke_polygon(xy, ink_width * factor)
+        parts.append("M" + "L".join(f"{x:.2f} {y:.2f}" for x, y in poly) + "Z")
+    return "".join(parts)
+
+
+def render_pages(lines, out_path, scale, spacing, margins, ruled, ink_width=0.35, ink_color="#162447",
+                 pen_variation=0.0, rng=None, pen_direction=0.0, pen_detail=1.5, pen_taper=0.0):
     page_w, page_h = 210.0, 297.0
     ml, mr, mt, mb = margins
     per_page = max(1, int((page_h - mt - mb) / spacing))
@@ -255,12 +320,18 @@ def render_pages(lines, out_path, scale, spacing, margins, ruled, ink_width=0.35
                     "x1": f"{ml:.2f}", "y1": f"{y_base:.2f}",
                     "x2": f"{page_w - mr:.2f}", "y2": f"{y_base:.2f}",
                     "stroke": "#cfd8dc", "stroke-width": "0.2"})
-            d = line_path(strokes_px, scale, ml, y_base)
-            if d:
-                ET.SubElement(root, "path", {
-                    "d": d, "fill": "none", "stroke": "#162447",
-                    "stroke-width": f"{ink_width}", "stroke-linecap": "round",
-                    "stroke-linejoin": "round"})
+            if pen_variation > 0:
+                d = line_shapes(strokes_px, scale, ml, y_base, ink_width, pen_variation, rng,
+                                pen_direction, pen_detail, pen_taper)
+                if d:
+                    ET.SubElement(root, "path", {"d": d, "fill": ink_color, "stroke": "none"})
+            else:
+                d = line_path(strokes_px, scale, ml, y_base)
+                if d:
+                    ET.SubElement(root, "path", {
+                        "d": d, "fill": "none", "stroke": ink_color,
+                        "stroke-width": f"{ink_width}", "stroke-linecap": "round",
+                        "stroke-linejoin": "round"})
         path = f"{stem}_{page_idx // per_page + 1}{ext}"
         ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
         written.append(path)
@@ -278,6 +349,20 @@ def main():
     parser.add_argument("--out", default="output_page.svg", help="output name; pages become name_1.svg, name_2.svg ...")
     parser.add_argument("--bias", type=float, default=0.75, help="neatness: 0.3 = messy, 1.0 = very neat")
     parser.add_argument("--scale", type=float, default=0.07, help="mm per recording pixel (0.07 = letters about 3 mm high)")
+    parser.add_argument("--x-height-mm", type=float, default=0.0,
+                        help="height of small letters in mm (overrides --scale); measure_sample.py suggests a value")
+    parser.add_argument("--slant", type=float, default=0.0,
+                        help="extra lean in degrees: positive leans right, negative leans left")
+    parser.add_argument("--ink-width", type=float, default=0.35, help="pen thickness in mm")
+    parser.add_argument("--ink-color", default="#162447", help="ink colour, e.g. #000000 for black")
+    parser.add_argument("--pen-variation", type=float, default=0.2,
+                        help="how much the pen thickness varies along a stroke (0 = constant, 0.2 = about +-20%%)")
+    parser.add_argument("--pen-detail", type=float, default=1.5,
+                        help="how quickly the thickness changes along a stroke, in points (smaller = quicker)")
+    parser.add_argument("--pen-taper", type=float, default=0.3,
+                        help="stroke ends get thinner by this fraction (0 = no taper)")
+    parser.add_argument("--pen-direction", type=float, default=0.0,
+                        help="positive = vertical parts thicker than horizontal ones, negative = thinner (0 = off)")
     parser.add_argument("--line-spacing", type=float, default=0.0, help="mm between lines; 0 = automatic")
     parser.add_argument("--margin-left", type=float, default=20.0)
     parser.add_argument("--margin-right", type=float, default=15.0)
@@ -318,13 +403,15 @@ def main():
     if unknown:
         print(f"WARNING: not in your handwriting data, will look wrong: {''.join(unknown)}")
 
-    scale = args.scale
+    geom = dataset_geometry()
+    x_height_px = geom["x_height_px"] if geom else X_HEIGHT_PX
+    scale = args.x_height_mm / x_height_px if args.x_height_mm else args.scale
     avail_w = 210.0 - args.margin_left - args.margin_right
     spacing = args.line_spacing or max(6.0, GUIDE_SPAN_PX * scale)
     margins = (args.margin_left, args.margin_right, args.margin_top, args.margin_bottom)
 
     total_words = sum(len(p.split()) for p in paragraphs)
-    print(f"{total_words} words | letter height about {X_HEIGHT_PX * scale:.1f} mm | line spacing {spacing:.1f} mm")
+    print(f"{total_words} words | letter height about {x_height_px * scale:.1f} mm | line spacing {spacing:.1f} mm")
 
     lines, done = [], 0
     for para in paragraphs:
@@ -336,7 +423,7 @@ def main():
                 strokes, finished = synthesize_line(model, token, char2idx, mean, std,
                                                     bias=args.bias, device=device,
                                                     tail_steps=args.tail_steps)
-                norm = normalize_word(strokes, stats["baseline_offset"])
+                norm = normalize_word(strokes, stats["baseline_offset"], args.slant)
                 if not norm:
                     continue
                 width = max(a[:, 0].max() for a in norm)
@@ -355,7 +442,9 @@ def main():
                 print(f"  {done}/{total_words} words")
         lines += layout_words(words, avail_w / scale, stats["space_px"])
 
-    for path in render_pages(lines, args.out, scale, spacing, margins, args.ruled):
+    for path in render_pages(lines, args.out, scale, spacing, margins, args.ruled, args.ink_width, args.ink_color,
+                           args.pen_variation, np.random.default_rng(args.seed),
+                           args.pen_direction, args.pen_detail, args.pen_taper):
         print(f"Saved {path}")
 
 
