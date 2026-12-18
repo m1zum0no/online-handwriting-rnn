@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turns a text file into handwritten A4 pages (SVG), writing word by word.
+"""Turns a text file into handwritten A5 pages (SVG), writing word by word.
 
 Usage:   python generate_page.py --input input_text.txt --out notes.svg
 Output:  notes_1.svg, notes_2.svg, ...  (one file per page)
@@ -27,16 +27,16 @@ GUIDE_SPAN_PX = 110.0          # typical top-to-bottom height of a written line,
 # 1. Measurements taken from your own words
 # ==========================================
 
-def word_stats(data_dir="dataset_words"):
+def word_stats(data_dir="dataset"):
     path = os.path.join(data_dir, "stats.json")
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    print("WARNING: dataset_words/stats.json not found, using default measurements.")
+    print("WARNING: dataset/stats.json not found, using default measurements.")
     return dict(space_px=25.0, baseline_offset=21.0)
 
 
-def load_width_model(data_dir="dataset_words"):
+def load_width_model(data_dir="dataset"):
     """Learns how wide each character usually is in your handwriting, so we can tell
     when a generated word came out too narrow (skipped letters) or too wide."""
     texts, widths = [], []
@@ -196,25 +196,47 @@ def normalize_word(strokes, baseline_offset, slant_deg=0.0):
     return out
 
 
-def layout_words(words, avail_px, space_px, wobble=1.2):
-    """Places words left to right and starts a new line when the next word does not fit."""
+def layout_words(words, avail_px, space_px, wobble=1.2, max_squeeze=0.80):
+    """Fits a line of words into avail_px. If slightly too wide (or ending in '-'),
+    tightens word gaps and gently narrows words instead of wrapping an orphan word."""
+    valid = [w for w in words if w]
+    if not valid:
+        return []
+
+    widths = [max(a[:, 0].max() for a in w) for w in valid]
+    gaps = [space_px * random.uniform(0.85, 1.2) for _ in range(len(valid) - 1)]
+    total_w = sum(widths) + sum(gaps)
+
+    # Calculate gentle horizontal compression if the line slightly overflows avail_px
+    squeeze = 1.0
+    if total_w > avail_px:
+        # 1. First shrink inter-word gaps down to 65% of normal space
+        min_gaps = [g * 0.65 for g in gaps]
+        if sum(widths) + sum(min_gaps) <= avail_px:
+            gaps = min_gaps
+        else:
+            gaps = min_gaps
+            # 2. Gently narrow words horizontally so the line fits without wrapping
+            needed_squeeze = (avail_px - sum(gaps)) / max(1.0, sum(widths))
+            squeeze = max(max_squeeze, needed_squeeze)
+
     lines, cur, cursor = [], [], 0.0
-    for w in words:
-        if not w:
-            continue
-        width = max(a[:, 0].max() for a in w)
-        gap = space_px * random.uniform(0.85, 1.2) if cur else 0.0
-        if cur and cursor + gap + width > avail_px:
+    for i, w in enumerate(valid):
+        gap = gaps[i - 1] if i > 0 else 0.0
+        width = widths[i] * squeeze
+        # Only wrap if the line is STILL way too long even after max_squeeze
+        if cur and cursor + gap + width > avail_px * 1.02:
             lines.append(cur)
             cur, cursor, gap = [], 0.0, 0.0
         start = cursor + gap
-        dy = random.gauss(0.0, wobble)                    # tiny baseline wobble per word
+        dy = random.gauss(0.0, wobble)
         for a in w:
             b = a.copy()
-            b[:, 0] += start
+            b[:, 0] = b[:, 0] * squeeze + start
             b[:, 1] += dy
             cur.append(b)
         cursor = start + width
+
     if cur:
         lines.append(cur)
     return lines
@@ -297,16 +319,19 @@ def line_shapes(strokes_px, scale, ox, oy, ink_width, variation, rng, direction=
 
 
 def render_pages(lines, out_path, scale, spacing, margins, ruled, ink_width=0.35, ink_color="#162447",
-                 pen_variation=0.0, rng=None, pen_direction=0.0, pen_detail=1.5, pen_taper=0.0):
-    page_w, page_h = 210.0, 297.0
+                 pen_variation=0.0, rng=None, pen_direction=0.0, pen_detail=1.5, pen_taper=0.0,
+                 page_size=(210.0, 297.0), mirror=False, first_back=False):
+    page_w, page_h = page_size
     ml, mr, mt, mb = margins
-    per_page = max(1, int((page_h - mt - mb) / spacing))
+    per_page = max(1, int((page_h - mt - mb) / spacing + 1e-6))
     stem, ext = os.path.splitext(out_path)
     ext = ext or ".svg"
 
     written = []
     for page_idx in range(0, len(lines), per_page):
         page_lines = lines[page_idx:page_idx + per_page]
+        back = mirror and (page_idx // per_page + int(first_back)) % 2 == 1
+        ml, mr = (margins[1], margins[0]) if back else (margins[0], margins[1])
         root = ET.Element("svg", {
             "xmlns": "http://www.w3.org/2000/svg",
             "width": f"{page_w}mm", "height": f"{page_h}mm",
@@ -374,7 +399,19 @@ def main():
                         help="extra steps allowed to finish the last stroke of a word")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--ruled", action="store_true", help="draw faint ruled lines")
+    parser.add_argument("--notebook", action="store_true", help="14.5x20.5 cm ringed notebook, 19 lines")
+    parser.add_argument("--first-side", choices=["front", "back"], default="front")
+    parser.add_argument("--space-mm", type=float, default=0.0, help="space between words; 0 = as recorded")
     args = parser.parse_args()
+    page_size = (210.0, 297.0)
+    if args.notebook:
+        page_size = (145.0, 205.0)
+        args.line_spacing = 10.0                                  # 10 mm between baselines
+        args.x_height_mm = args.x_height_mm or 4.5                # bump from 3.5 -> 4.5 mm to compensate for dataset x_height_px
+        args.space_mm = args.space_mm or 4.5                      # 4.5 mm between words
+        args.margin_left, args.margin_right = 14.0, 11.0          # 1.4 cm left, 1.1 cm right
+        args.margin_top = 6.0                                     # first baseline at 16.0 mm
+        args.margin_bottom = 9.0                                  # 19 lines total
 
     if args.seed is not None:
         np.random.seed(args.seed)
@@ -404,9 +441,12 @@ def main():
         print(f"WARNING: not in your handwriting data, will look wrong: {''.join(unknown)}")
 
     geom = dataset_geometry()
-    x_height_px = geom["x_height_px"] if geom else X_HEIGHT_PX
+    x_height_px = X_HEIGHT_PX if args.notebook else (geom["x_height_px"] if geom else X_HEIGHT_PX)
     scale = args.x_height_mm / x_height_px if args.x_height_mm else args.scale
-    avail_w = 210.0 - args.margin_left - args.margin_right
+    # Calibrate horizontal width so ~38 characters (including spaces) fit 120 mm
+    avail_w = page_size[0] - args.margin_left - args.margin_right
+
+    avail_w = page_size[0] - args.margin_left - args.margin_right
     spacing = args.line_spacing or max(6.0, GUIDE_SPAN_PX * scale)
     margins = (args.margin_left, args.margin_right, args.margin_top, args.margin_bottom)
 
@@ -436,15 +476,25 @@ def main():
             else:
                 if best[0] > 0.5:
                     print(f"  note: this word probably looks off: {token}")
-                words.append(best[1])
+                # Recorded writing was a bit wider than the real handwriting 
+                # words.append([a * [0.88, 1.0] for a in best[1]])
+                words.append([a for a in best[1]])
+
             done += 1
             if done % 10 == 0 or done == total_words:
                 print(f"  {done}/{total_words} words")
-        lines += layout_words(words, avail_w / scale, stats["space_px"])
+        is_hyphenated = para.rstrip().endswith("-")
+        lines += layout_words(
+            words,
+            avail_w / scale,
+            args.space_mm / scale if args.space_mm else stats["space_px"],
+            max_squeeze=0.72 if is_hyphenated else 0.80,
+        )
 
     for path in render_pages(lines, args.out, scale, spacing, margins, args.ruled, args.ink_width, args.ink_color,
                            args.pen_variation, np.random.default_rng(args.seed),
-                           args.pen_direction, args.pen_detail, args.pen_taper):
+                           args.pen_direction, args.pen_detail, args.pen_taper,
+                           page_size, args.notebook, args.first_side == "back"):
         print(f"Saved {path}")
 
 

@@ -117,11 +117,11 @@ class HandwritingDataset(Dataset):
         return text_ids, seq.astype(np.float32)
 
 
-def build_datasets(data_dir="dataset", val_fraction=VAL_FRACTION, seed=0):
-    files = sorted(glob.glob(os.path.join(data_dir, "line_*.json")) +
-                   glob.glob(os.path.join(data_dir, "word_*.json")))
+def build_datasets(data_dir="dataset", val_fraction=VAL_FRACTION, seed=0, init=None):
+    files = sorted(fp for d in data_dir.split(",") for kind in ("line", "word", "sample")
+                   for fp in glob.glob(os.path.join(d, f"{kind}_*.json")))
     if not files:
-        raise RuntimeError(f"No line_*.json or word_*.json files found in {data_dir}/")
+        raise RuntimeError(f"No line_*.json or word_*.json or sample_*.json files found in {data_dir}/")
 
     items = []
     for fp in files:
@@ -140,6 +140,9 @@ def build_datasets(data_dir="dataset", val_fraction=VAL_FRACTION, seed=0):
     for text, _ in items:
         all_chars.update(text)
     vocab = ["<PAD>", "<UNK>", "<END>"] + sorted(all_chars.keys())
+    if init:        # keep the pretrained character numbers, add new characters at the end
+        old = sorted(init["char2idx"], key=init["char2idx"].get)
+        vocab = old + [c for c in vocab if c not in init["char2idx"]]
     char2idx = {c: i for i, c in enumerate(vocab)}
     idx2char = {i: c for i, c in enumerate(vocab)}
 
@@ -166,6 +169,9 @@ def build_datasets(data_dir="dataset", val_fraction=VAL_FRACTION, seed=0):
 
     def encode(text):
         return np.array([char2idx.get(c, 1) for c in text] + [END_IDX], dtype=np.int64)
+
+    if init:        # the network only understands the scale it was pretrained with
+        std, mean, kappa_scale = init["std"], init["mean"], init["kappa_scale"]
 
     # Repeat lines that contain rare characters (augmentation makes each copy different)
     train_counts = Counter()
@@ -349,11 +355,12 @@ def report_alignment(model, loader, device):
           f"(healthy = numbers grow steadily, roughly {[round(n_chars*f) for f in (0.25,0.5,0.75,1.0)]})")
 
 
-def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=200, resume=""):
+def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=200, resume="", init="", out_dir="checkpoints"):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     log(f"Training on device: {device}")
 
-    train_ds, val_ds, info = build_datasets(data_dir)
+    pre = torch.load(init, map_location=device, weights_only=False) if init else None
+    train_ds, val_ds, info = build_datasets(data_dir, init=pre)
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
 
@@ -362,14 +369,43 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
         vocab_size=len(info["char2idx"]), kappa_scale=info["kappa_scale"], **config
     ).to(device)
 
-    best_val = float("inf")
+    best_val = float("inf")        # not taken from --init: synthetic loss is not comparable
+    if pre:
+        state = dict(pre["model_state"])
+        emb = model.char_embed.weight.detach().clone()
+        old_emb = state["char_embed.weight"]
+        emb[:len(old_emb)] = old_emb
+        state["char_embed.weight"] = emb
+        model.load_state_dict(state)
+        log(f"Fine-tuning from {init} ({len(emb) - len(old_emb)} new characters)")
     if resume and os.path.isfile(resume):
         ckpt = torch.load(resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state"])
         best_val = ckpt.get("val_loss", float("inf"))
         log(f"Resumed weights from {resume} (starting best_val = {best_val:.3f})")
 
+    # Warm-start lookalike characters from their high-frequency synthetic twins
+    HOMOGLYPH_GROUPS = [
+        ("е", "e", "ѐ", "ё"), ("о", "o"), ("а", "a"), ("с", "c"), ("р", "p"), ("х", "x"), ("у", "y"),
+        ("Е", "E", "Ё"), ("О", "O"), ("А", "A"), ("С", "C"), ("Р", "P"), ("Х", "X"), ("Т", "T"),
+        ("М", "M"), ("Н", "H"), ("В", "B"), ("К", "K"), ('"', "»", "«"), 
+        ("∆", "Δ"), ("-", "−", "–", "—"), ("·", "⋅", "∗"), ("/", "∕"),
+    ]
+    char2idx = info["char2idx"]
+    with torch.no_grad():
+        for group in HOMOGLYPH_GROUPS:
+            ids = [char2idx[c] for c in group if c in char2idx]
+            if len(ids) > 1:
+                src_id = ids[0]
+                for dst_id in ids[1:]:
+                    model.char_embed.weight[dst_id].copy_(model.char_embed.weight[src_id])
+                    
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    # optimizer = torch.optim.AdamW([
+    #     {"params": model.char_embed.parameters(), "lr": lr * 5.0},
+    #     {"params": [p for n, p in model.named_parameters() if not n.startswith("char_embed")], "lr": lr},
+    # ], weight_decay=1e-4)
+
     total_steps = epochs * len(train_loader)
 
     def lr_factor(step):
@@ -380,7 +416,7 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
 
-    os.makedirs("checkpoints", exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
 
     # If validation loss doesn't improve for 35 epochs, training exits.
     epochs_no_improve = 0
@@ -424,7 +460,7 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
         if val_loss < best_val:
             best_val = val_loss
             epochs_no_improve = 0
-            save("checkpoints/handwriting_model.pt", epoch, val_loss)
+            save(os.path.join(out_dir, "handwriting_model.pt"), epoch, val_loss)
         else:
             epochs_no_improve += 1
 
@@ -433,7 +469,7 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
                   f"validation {val_loss:.3f} | best {best_val:.3f}")
         if epoch % 25 == 0:
             report_alignment(model, val_loader, device)
-            save("checkpoints/last.pt", epoch, val_loss)
+            save(os.path.join(out_dir, "last.pt"), epoch, val_loss)
 
         # Early exit when training is stuck.
         if epochs_no_improve >= patience:
@@ -441,8 +477,8 @@ def train(data_dir="dataset", epochs=100, batch_size=8, lr=5e-4, warmup_steps=20
             break
 
 
-    save("checkpoints/last.pt", epochs, val_loss)
-    log(f"Done. Best validation loss {best_val:.3f} saved in checkpoints/handwriting_model.pt")
+    save(os.path.join(out_dir, "last.pt"), epochs, val_loss)
+    log(f"Done. Best validation loss {best_val:.3f} saved in {out_dir}/handwriting_model.pt")
 
 
 if __name__ == "__main__":
@@ -454,5 +490,7 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--resume", default="", help="specify 'checkpoints/handwriting_model.pt' if want to resume")
 
+    ap.add_argument("--init", default="", help="pretrained checkpoint to fine-tune from")
+    ap.add_argument("--out", default="checkpoints", help="folder for the checkpoints")
     a = ap.parse_args()
-    train(data_dir=a.data, epochs=a.epochs, batch_size=a.batch, lr=a.lr, resume=a.resume)
+    train(init=a.init, out_dir=a.out, data_dir=a.data, epochs=a.epochs, batch_size=a.batch, lr=a.lr, resume=a.resume)
